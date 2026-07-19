@@ -2,8 +2,7 @@
 
 This repository contains the implementation of **DreamTS**
 (**Dream**ing at **T**wo **S**cales), a graph world model for high-frequency urban
-dispatch, introduced in the AAAI 2027 submission
-*Dreaming at Two Scales: A Graph World Model for High-Frequency Urban Dispatch*.
+dispatch.
 
 ![DreamTS architecture](assets/mainfig.png)
 
@@ -54,14 +53,6 @@ metrics in every city.
 ![Main results across four cities](assets/main_results.png)
 -->
 
-## Release Scope
-
-This release contains the complete training and evaluation code of the world model, unit
-tests, the processed Bay Area dataset, and its static travel-time graph. The single-city
-release keeps every repository file below GitHub's regular 100 MB upload limit. No
-pretrained checkpoints or experiment logs are included, and the reinforcement-learning
-dispatch agent described in the paper is not part of this code release.
-
 ## Repository Structure
 
 ```text
@@ -103,15 +94,7 @@ where internal node ID `0` is the transit-buffer virtual node and real stations 
 |---|---:|---:|
 | Bay Area | 62,169 | 654 |
 
-See [data/README.md](data/README.md) for schemas and split sizes. The Bay Area HDF5 file is
-approximately 91 MiB. OD actions use a lossless compressed CSR layout so the complete
-dataset can be committed without Git LFS.
-
-After cloning, verify the files with
-
-```bash
-sha256sum -c data/SHA256SUMS
-```
+See [data/README.md](data/README.md) for schemas and split sizes.
 
 ## Installation
 
@@ -173,19 +156,6 @@ python evaluate.py \
 ```
 
 The evaluation command runs the complete model used by the main experiment.
-
-## Tests and Code Quality
-
-```bash
-python -m unittest discover -s tests -v
-ruff check .
-black --check .
-```
-
-The tests cover edge-order and padding invariance, invalid actions, community permutation
-equivariance, virtual-node handling, zero-initialized community equivalence, stochastic and
-deterministic rollout behavior, ZINB stability, graph preprocessing, checkpoint validation,
-and end-to-end loss/backpropagation shapes.
 
 ## Reproducibility Notes
 
