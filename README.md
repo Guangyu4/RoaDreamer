@@ -2,7 +2,19 @@
 
 This repository contains the implementation of **DreamTS**
 (**Dream**ing at **T**wo **S**cales), a graph world model for high-frequency urban
-dispatch.
+dispatch. The work introduces a new task, a new method, and a new dataset.
+
+- **New task.** Forecasting models leave the dispatch action outside their inputs, and
+  conditional generators never observe the state the system currently occupies. We instead
+  frame urban rebalancing as world modelling, where the model is rooted in the current
+  system state and rolls the city forward step by step under the dispatch actions a
+  decision maker contemplates.
+- **New method.** DreamTS lifts the recurrent state-space design onto the station graph
+  and splits every dispatch action between the station level and a learned community
+  level, so interventions of different reach operate at their respective scales.
+- **New dataset.** By extending the Edmonds-Karp algorithm, we recover the dispatch events
+  of four cities over two years purely from open records, pair each event with the change
+  it caused, and release the first such collection that involves no private data.
 
 ![DreamTS architecture](assets/mainfig.png)
 
@@ -12,14 +24,7 @@ and the decoder outputs form the training losses.*
 
 ## Overview
 
-High-frequency dispatch decisions, such as rebalancing a bike-sharing system, keep
-reshaping a city long after each intervention is issued. Forecasting models leave the
-action outside their inputs, and conditional generators never observe the state the system
-currently occupies. DreamTS instead rolls the system forward from its current state under
-the actions a decision maker contemplates.
-
-The model lifts the recurrent state-space design onto the station graph and splits every
-dispatch action between two scales.
+Every rollout step injects the dispatch actions at two scales.
 
 - **Station level.** Each OD dispatch edge builds a directed message between its endpoint
   embeddings, and every station aggregates its incoming and outgoing messages weighted by
