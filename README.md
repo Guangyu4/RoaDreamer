@@ -38,9 +38,12 @@ The dispatch events of four cities over two years are reconstructed purely from 
 records by an extended Edmonds-Karp procedure, with no private data involved. This
 repository releases the processed Bay Area part.
 
-| City | Samples | Real nodes |
-|---|---:|---:|
-| Bay Area | 62,169 | 654 |
+| City | Stations | Samples | Action Edges |
+|---|---:|---:|---:|
+| DC | 862 | 62,157 | 4,447,061 |
+| Chicago | 2,069 | 62,162 | 3,329,751 |
+| NYC | 2,390 | 62,157 | 39,514,193 |
+| Bay Area | 654 | 62,169 | 4,254,207 |
 
 See [data/README.md](data/README.md) for schemas and split sizes.
 
