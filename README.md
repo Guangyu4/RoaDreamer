@@ -2,19 +2,7 @@
 
 This repository contains the implementation of **DreamTS**
 (**Dream**ing at **T**wo **S**cales), a graph world model for high-frequency urban
-dispatch. The work introduces a new task, a new method, and a new dataset.
-
-- **New task.** Forecasting models leave the dispatch action outside their inputs, and
-  conditional generators never observe the state the system currently occupies. We instead
-  frame urban rebalancing as world modelling, where the model is rooted in the current
-  system state and rolls the city forward step by step under the dispatch actions a
-  decision maker contemplates.
-- **New method.** DreamTS lifts the recurrent state-space design onto the station graph
-  and splits every dispatch action between the station level and a learned community
-  level, so interventions of different reach operate at their respective scales.
-- **New dataset.** By extending the Edmonds-Karp algorithm, we recover the dispatch events
-  of four cities over two years purely from open records, pair each event with the change
-  it caused, and release the first such collection that involves no private data.
+dispatch.
 
 ![DreamTS architecture](assets/mainfig.png)
 
@@ -24,7 +12,18 @@ and the decoder outputs form the training losses.*
 
 ## Overview
 
-Every rollout step injects the dispatch actions at two scales.
+### A New Task
+
+High-frequency dispatch decisions, such as rebalancing a bike-sharing system, keep
+reshaping a city long after each intervention is issued. Forecasting models leave the
+action outside their inputs, and conditional generators never observe the state the system
+currently occupies. DreamTS instead roots itself in the current system state and rolls the
+city forward step by step under the dispatch actions a decision maker contemplates.
+
+### A New Method
+
+The model lifts the recurrent state-space design onto the station graph and splits every
+dispatch action between two scales.
 
 - **Station level.** Each OD dispatch edge builds a directed message between its endpoint
   embeddings, and every station aggregates its incoming and outgoing messages weighted by
@@ -43,6 +42,14 @@ node-wise GRU carries all states to the next step. Flow is decoded with a zero-i
 negative-binomial distribution, the inventory decoder is anchored to the flow conservation
 identity, and a balanced KL term regularises the latent.
 
+### A New Dataset
+
+By extending the Edmonds-Karp algorithm with a transit buffer, the dispatch events of four
+cities over two years are recovered purely from open records, and each recovered event is
+paired with the change it caused in the system, forming the first such collection that
+involves no private data. This repository releases the processed Bay Area part of the
+benchmark, described in [Data](#data).
+
 ## Main Results
 
 DreamTS is evaluated on twenty-four months of operation in Washington, D.C., Chicago, New
@@ -53,10 +60,7 @@ conditional generators (T2S, VerbalTS, Diffusion-TS, Net-Ev²), and adapted worl
 divergence (JSD), and the normalised root mean squared error (NRMSE). DreamTS improves all
 metrics in every city.
 
-<!-- TODO: save a screenshot of the main results table as assets/main_results.png,
-     then replace this whole comment block with the single line:
-![Main results across four cities](assets/main_results.png)
--->
+![Main results across four cities](assets/image.png)
 
 ## Repository Structure
 
