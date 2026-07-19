@@ -8,12 +8,12 @@ import h5py
 import numpy as np
 import torch
 
-from community_graph_rssm.data import read_action_rows
-from community_graph_rssm.experiment import load_static_graph, validate_checkpoint
-from community_graph_rssm.model import (
+from dreamts.data import read_action_rows
+from dreamts.experiment import load_static_graph, validate_checkpoint
+from dreamts.model import (
     CommunityFlowBlock,
     CommunityGraphBlock,
-    CommunityGraphRSSM,
+    DreamTS,
     EdgeFlowMessagePassing,
     ZINBDecoder,
 )
@@ -29,10 +29,10 @@ class IdentityScaler:
         return value
 
 
-def make_test_model(n_nodes: int = 5, horizon: int = 3) -> CommunityGraphRSSM:
+def make_test_model(n_nodes: int = 5, horizon: int = 3) -> DreamTS:
     nodes = torch.arange(n_nodes + 1)
     edge_index = torch.stack([nodes, nodes], dim=0)
-    return CommunityGraphRSSM(
+    return DreamTS(
         n_nodes,
         static_edge_index=edge_index,
         static_edge_weight=torch.ones(n_nodes + 1),
@@ -133,8 +133,8 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(torch.equal(sampled_a, sampled_b))
 
     def test_public_api_has_no_action_raw(self) -> None:
-        self.assertNotIn("action_raw", inspect.signature(CommunityGraphRSSM.loss).parameters)
-        self.assertNotIn("action_raw", inspect.signature(CommunityGraphRSSM.rollout).parameters)
+        self.assertNotIn("action_raw", inspect.signature(DreamTS.loss).parameters)
+        self.assertNotIn("action_raw", inspect.signature(DreamTS.rollout).parameters)
 
     def test_edge_flow_changes_prediction(self) -> None:
         torch.manual_seed(4)

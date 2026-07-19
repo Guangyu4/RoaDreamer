@@ -7,8 +7,8 @@ from pathlib import Path
 import h5py
 import torch
 
-from community_graph_rssm.data import h5_path
-from community_graph_rssm.experiment import (
+from dreamts.data import h5_path
+from dreamts.experiment import (
     ChannelScaler,
     ScalarScaler,
     configure_runtime_threads,
@@ -19,7 +19,7 @@ from community_graph_rssm.experiment import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a Community Graph-RSSM checkpoint.")
+    parser = argparse.ArgumentParser(description="Evaluate a DreamTS checkpoint.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=None)
@@ -65,7 +65,7 @@ def main() -> int:
     flow_scaler = ChannelScaler(checkpoint["flow_scaler_mean"], checkpoint["flow_scaler_std"]).to(
         device
     )
-    output = cli.out_dir / saved_args.city / "community_graph_rssm"
+    output = cli.out_dir / saved_args.city / "dreamts"
     metrics = evaluate_split(
         saved_args, model, "test", state_scaler, flow_scaler, device, None, save_dir=output
     )

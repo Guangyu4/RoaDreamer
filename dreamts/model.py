@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from .distributions import normal_kl
 
-ARCHITECTURE = "community_graph_rssm_v1"
+ARCHITECTURE = "dreamts_v1"
 SCHEMA_VERSION = 1
 
 
@@ -546,7 +546,7 @@ class StateDeltaDecoder(nn.Module):
         return F.softplus(previous_raw + delta, beta=5.0)
 
 
-class CommunityGraphRSSM(nn.Module):
+class DreamTS(nn.Module):
     def __init__(
         self,
         n_nodes: int,

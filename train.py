@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Command-line entry point for Community Graph-RSSM training."""
+"""Command-line entry point for DreamTS training."""
 
-from community_graph_rssm.experiment import main
+from dreamts.experiment import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

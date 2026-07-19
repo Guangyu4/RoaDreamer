@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .data import BatchLoader, h5_path, read_action_rows, split_ranges
-from .model import ARCHITECTURE, SCHEMA_VERSION, CommunityGraphRSSM
+from .model import ARCHITECTURE, SCHEMA_VERSION, DreamTS
 
 ROOT = Path(__file__).resolve().parent
 THREAD_ENV_VARS = (
@@ -513,8 +513,8 @@ def instantiate_model(
     edge_weight: torch.Tensor,
     link_positive_index: torch.Tensor | None = None,
     link_negative_index: torch.Tensor | None = None,
-) -> CommunityGraphRSSM:
-    return CommunityGraphRSSM(
+) -> DreamTS:
+    return DreamTS(
         n_nodes,
         static_edge_index=edge_index,
         static_edge_weight=edge_weight,
@@ -590,7 +590,7 @@ def eval_metrics(
 
 def checkpoint_payload(
     args: argparse.Namespace,
-    model: CommunityGraphRSSM,
+    model: DreamTS,
     optimizer: torch.optim.Optimizer,
     scheduler,
     epoch: int,
@@ -603,7 +603,7 @@ def checkpoint_payload(
     return {
         "schema_version": SCHEMA_VERSION,
         "architecture": ARCHITECTURE,
-        "model_name": "community_graph_rssm",
+        "model_name": "dreamts",
         "city": args.city,
         "model_config": model.model_config,
         "static_edge_index": adjacency.indices().cpu(),
@@ -648,7 +648,7 @@ def batch_tensors(
 @torch.no_grad()
 def evaluate_split(
     args: argparse.Namespace,
-    model: CommunityGraphRSSM,
+    model: DreamTS,
     split: str,
     state_scaler: ScalarScaler,
     flow_scaler: ChannelScaler,
@@ -720,7 +720,7 @@ def evaluate_split(
 
 def train_model(
     args: argparse.Namespace,
-    model: CommunityGraphRSSM,
+    model: DreamTS,
     state_scaler: ScalarScaler,
     flow_scaler: ChannelScaler,
     device: torch.device,
@@ -827,7 +827,7 @@ def train_model(
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train the community Graph-RSSM world model on raw OD edge flows."
+        description="Train the DreamTS world model on raw OD edge flows."
     )
     parser.add_argument("--city", default="bayarea")
     parser.add_argument("--data-dir", type=Path, default=ROOT.parent / "data")
@@ -874,7 +874,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> dict[str, float]:
-    out_dir = args.out_dir / args.city / "community_graph_rssm"
+    out_dir = args.out_dir / args.city / "dreamts"
     setup_logging(out_dir, append=args.resume_checkpoint is not None)
     seed_everything(args.seed)
     device = torch.device(
