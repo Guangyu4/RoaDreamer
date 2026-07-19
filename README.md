@@ -4,25 +4,37 @@ This repository contains the implementation of **DreamTS**
 (**Dream**ing at **T**wo **S**cales), a graph world model for high-frequency urban
 dispatch.
 
-![DreamTS architecture](assets/mainfig.png)
-
-*One rollout step of DreamTS from step 0 to step 1. Dispatch actions are injected at the
-station level and at a learned community level, a node-wise GRU advances all latent states,
-and the decoder outputs form the training losses.*
-
-## Overview
-
-### A New Task
+## A New Task
 
 High-frequency dispatch decisions, such as rebalancing a bike-sharing system, keep
 reshaping a city long after each intervention is issued. Forecasting models leave the
 action outside their inputs, and conditional generators never observe the state the system
-currently occupies. DreamTS instead roots itself in the current system state and rolls the
-city forward step by step under the dispatch actions a decision maker contemplates.
+currently occupies, so neither can reveal how the system will evolve once a contemplated
+decision takes effect. We therefore study urban dispatch as world modelling.
 
-### A New Method
+We consider a station-based shared-mobility system with $N$ stations. The operator
+continuously issues dispatch actions, each a tuple $(o, d, c)$ that relocates $c$ bikes
+from origin station $o$ to destination station $d$, and $\mathcal{A}_t$ collects the
+actions issued at step $t$. The inventory $s_t$ records the number of available bikes at
+every station, and the user flow $f_t$ collects the arrivals and departures during step
+$t$. Given an initial inventory $s_0$ and a prospective action sequence
+$\mathcal{A}_{0:H-1}$, the task is to learn a world model $\mathcal{M}$ that maintains a
+latent state encoding the evolving system, advances this state under the injected actions,
+and decodes the resulting flow over a horizon of $H$ steps,
 
-The model lifts the recurrent state-space design onto the station graph and splits every
+$$
+\mathcal{M}\colon \bigl(s_0,\,\mathcal{A}_{0:H-1}\bigr)
+\;\longmapsto\; z_{1:H}
+\;\longmapsto\; p\bigl(f_{1:H}\bigr),
+$$
+
+where $z_{1:H}$ is the inferred latent trajectory and
+$f_{1:H}\in\mathbb{R}_{\ge 0}^{H\times N\times 2}$ is the flow rolled out over the
+horizon.
+
+## A New Method
+
+DreamTS lifts the recurrent state-space design onto the station graph and splits every
 dispatch action between two scales.
 
 - **Station level.** Each OD dispatch edge builds a directed message between its endpoint
@@ -42,13 +54,33 @@ node-wise GRU carries all states to the next step. Flow is decoded with a zero-i
 negative-binomial distribution, the inventory decoder is anchored to the flow conservation
 identity, and a balanced KL term regularises the latent.
 
-### A New Dataset
+![DreamTS architecture](assets/mainfig.png)
 
-By extending the Edmonds-Karp algorithm with a transit buffer, the dispatch events of four
-cities over two years are recovered purely from open records, and each recovered event is
-paired with the change it caused in the system, forming the first such collection that
-involves no private data. This repository releases the processed Bay Area part of the
-benchmark, described in [Data](#data).
+*One rollout step of DreamTS from step 0 to step 1. Dispatch actions are injected at the
+station level and at a learned community level, a node-wise GRU advances all latent states,
+and the decoder outputs form the training losses.*
+
+## A New Dataset
+
+Rebalancing logs trace how the operator reacts to the behaviour of individual riders, so
+they are never released publicly. We instead reconstruct dispatch events solely from open
+records. Contrasting station inventory snapshots with anonymised trip records isolates the
+inventory changes that user trips alone cannot explain, and recovering where each movement
+begins and ends is posed as a maximum flow problem, where an extended Edmonds-Karp
+procedure with a transit buffer matches relocations that load in one window and unload
+several windows later. Applied to four cities, the procedure yields a benchmark covering
+two years of dispatch events, each paired with the change it caused and involving no
+private data.
+
+This repository releases the processed Bay Area part of the benchmark. Every sample pairs
+the current station state with the raw OD dispatch actions of the form
+`[step, origin, destination, count]` and an eight-step arrival/departure target.
+
+| City | Samples | Real nodes |
+|---|---:|---:|
+| Bay Area | 62,169 | 654 |
+
+See [data/README.md](data/README.md) for schemas and split sizes.
 
 ## Main Results
 
@@ -67,7 +99,8 @@ metrics in every city.
 ```text
 .
 ├── assets/
-│   └── mainfig.png         # Architecture figure
+│   ├── mainfig.png         # Architecture figure
+│   └── image.png           # Main results table
 ├── dreamts/
 │   ├── data.py             # HDF5 loading and chronological splits
 │   ├── distributions.py    # Distribution helpers
@@ -85,25 +118,6 @@ metrics in every city.
 ├── requirements.txt
 └── pyproject.toml
 ```
-
-## Data
-
-The release contains 62,169 preconstructed Bay Area samples. Every sample pairs the current
-station state with the raw OD dispatch actions and an eight-step arrival/departure target.
-Raw OD actions have the form
-
-```text
-[step, origin, destination, count]
-```
-
-where internal node ID `0` is the transit-buffer virtual node and real stations use IDs
-`1..G`.
-
-| City | Samples | Real nodes |
-|---|---:|---:|
-| Bay Area | 62,169 | 654 |
-
-See [data/README.md](data/README.md) for schemas and split sizes.
 
 ## Installation
 
