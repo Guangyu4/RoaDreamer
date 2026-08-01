@@ -7,8 +7,8 @@ from pathlib import Path
 import h5py
 import torch
 
-from dreamts.data import h5_path
-from dreamts.experiment import (
+from roadreamer.data import h5_path
+from roadreamer.experiment import (
     ChannelScaler,
     ScalarScaler,
     configure_runtime_threads,
@@ -19,7 +19,7 @@ from dreamts.experiment import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a DreamTS checkpoint.")
+    parser = argparse.ArgumentParser(description="Evaluate a RoaDreamer checkpoint.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=None)
@@ -55,8 +55,8 @@ def main() -> int:
         n_nodes,
         checkpoint["static_edge_index"],
         checkpoint["static_edge_weight"],
-        checkpoint["community_link_positive_index"],
-        checkpoint["community_link_negative_index"],
+        checkpoint["district_link_positive_index"],
+        checkpoint["district_link_negative_index"],
     ).to(device)
     model.load_state_dict(checkpoint["model"], strict=True)
     state_scaler = ScalarScaler(
@@ -65,7 +65,7 @@ def main() -> int:
     flow_scaler = ChannelScaler(checkpoint["flow_scaler_mean"], checkpoint["flow_scaler_std"]).to(
         device
     )
-    output = cli.out_dir / saved_args.city / "dreamts"
+    output = cli.out_dir / saved_args.city / "roadreamer"
     metrics = evaluate_split(
         saved_args, model, "test", state_scaler, flow_scaler, device, None, save_dir=output
     )

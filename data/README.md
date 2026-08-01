@@ -32,3 +32,7 @@ The `data/graphs/bayarea.npz` file contains only the arrays used during training
 - `edge_time_s`: travel time associated with each edge.
 - `n_nodes`: number of real stations.
 - `city`: dataset key.
+
+This graph is the only geographic input the model receives. The symmetrically normalised
+Laplacian of its station subgraph supplies the spectral position of every station, so no
+station coordinate is released and none is required to train or evaluate the model.

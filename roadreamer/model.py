@@ -8,8 +8,8 @@ import torch.nn.functional as F
 
 from .distributions import normal_kl
 
-ARCHITECTURE = "dreamts_v1"
-SCHEMA_VERSION = 1
+ARCHITECTURE = "roadreamer_v1"
+SCHEMA_VERSION = 2
 
 
 def mlp(
@@ -91,6 +91,88 @@ def station_subgraph(adjacency: torch.Tensor, n_nodes: int) -> torch.Tensor:
         dtype=adjacency.dtype,
         device=adjacency.device,
     ).coalesce()
+
+
+def laplacian_positional_encoding(station_adjacency: torch.Tensor, k: int) -> torch.Tensor:
+    """Eigenvectors v_2..v_{K+1} of the symmetrically normalised Laplacian L = I - D^-1/2 W D^-1/2.
+
+    The travel-time graph is the only geographic input, so the spectral position is
+    derived from the released adjacency alone and no station coordinate is required.
+    """
+    weight = station_adjacency.coalesce().to_dense().float()
+    n_nodes = weight.shape[0]
+    weight = 0.5 * (weight + weight.t())
+    weight.fill_diagonal_(0.0)
+    weight = weight.clamp_min(0.0)
+    degree = weight.sum(dim=1)
+    inverse_sqrt = torch.where(
+        degree > 0, degree.clamp_min(1e-12).rsqrt(), torch.zeros_like(degree)
+    )
+    laplacian = torch.eye(n_nodes) - inverse_sqrt.unsqueeze(1) * weight * inverse_sqrt.unsqueeze(0)
+    laplacian = 0.5 * (laplacian + laplacian.t())
+    _, vectors = torch.linalg.eigh(laplacian)
+    # eigh returns ascending eigenvalues, so column 0 is the trivial mode v_1 and is dropped
+    available = max(0, min(int(k), n_nodes - 1))
+    encoding = vectors[:, 1 : 1 + available]
+    if available:
+        pivot = encoding.abs().argmax(dim=0, keepdim=True)
+        sign = torch.sign(encoding.gather(0, pivot))
+        encoding = encoding * torch.where(sign == 0, torch.ones_like(sign), sign)
+    if available < int(k):
+        encoding = torch.cat(
+            [encoding, encoding.new_zeros(n_nodes, int(k) - available)], dim=-1
+        )
+    return encoding.contiguous()
+
+
+class GeographicPrior(nn.Module):
+    """Anchors the district assignment with a geographic descriptor of every station.
+
+    The descriptor g_i concatenates the fixed spectral position P_i of station i on the
+    travel-time graph with a per-station embedding omega_i that trains with the model.
+    An encoder phi_geo maps g_i to the node width and a small weight alpha blends the
+    prior into the state, h_hat = h + alpha * phi_geo(g).
+    """
+
+    def __init__(
+        self,
+        n_nodes: int,
+        node_dim: int,
+        station_adjacency: torch.Tensor,
+        spectral_dim: int,
+        embedding_dim: int,
+        strength: float,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.n_nodes = int(n_nodes)
+        self.spectral_dim = max(0, int(spectral_dim))
+        self.embedding_dim = max(0, int(embedding_dim))
+        self.strength = float(strength)
+        self.register_buffer(
+            "spectral_position",
+            laplacian_positional_encoding(station_adjacency, self.spectral_dim),
+        )
+        self.embedding = nn.Parameter(torch.empty(self.n_nodes, self.embedding_dim))
+        nn.init.normal_(self.embedding, std=0.02)
+        self.encoder = mlp(
+            self.spectral_dim + self.embedding_dim,
+            node_dim,
+            node_dim,
+            layers=1,
+            dropout=dropout,
+        )
+
+    def descriptor(self, dtype: torch.dtype) -> torch.Tensor:
+        return torch.cat(
+            [self.spectral_position.to(dtype=dtype), self.embedding.to(dtype=dtype)], dim=-1
+        )
+
+    def forward(self, station_hidden: torch.Tensor) -> torch.Tensor:
+        if self.strength == 0.0 or self.spectral_dim + self.embedding_dim == 0:
+            return station_hidden
+        prior = self.encoder(self.descriptor(station_hidden.dtype))
+        return station_hidden + self.strength * prior.unsqueeze(0)
 
 
 class StaticGraphBlock(nn.Module):
@@ -260,8 +342,8 @@ class EdgeFlowMessagePassing(nn.Module):
         return self.norm(hidden + update), stats
 
 
-class CommunityGraphBlock(nn.Module):
-    """Permutation-equivariant propagation over content-defined community slots."""
+class DistrictGraphBlock(nn.Module):
+    """Permutation-equivariant propagation over content-defined district slots."""
 
     def __init__(self, node_dim: int, dropout: float) -> None:
         super().__init__()
@@ -273,14 +355,14 @@ class CommunityGraphBlock(nn.Module):
 
     def forward(self, hidden: torch.Tensor, adjacency: torch.Tensor) -> torch.Tensor:
         if hidden.ndim != 3 or adjacency.shape != hidden.shape[:2] + (hidden.shape[1],):
-            raise ValueError("community hidden/adjacency shape mismatch")
+            raise ValueError("district hidden/adjacency shape mismatch")
         neighbor = torch.bmm(adjacency, self.neighbor_proj(hidden))
         hidden = self.graph_norm(hidden + self.self_proj(hidden) + neighbor)
         return self.ffn_norm(hidden + self.ffn(hidden))
 
 
-class CommunityFlowBlock(nn.Module):
-    """Shared-parameter directed message passing over a dense community flow graph."""
+class DistrictFlowBlock(nn.Module):
+    """Shared-parameter directed message passing over a dense district flow graph."""
 
     def __init__(self, node_dim: int, dropout: float) -> None:
         super().__init__()
@@ -289,11 +371,11 @@ class CommunityFlowBlock(nn.Module):
         self.norm = nn.LayerNorm(node_dim)
 
     def forward(self, hidden: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
-        batch_size, communities, node_dim = hidden.shape
-        if flow.shape != (batch_size, communities, communities):
-            raise ValueError("community flow shape mismatch")
-        source = hidden.unsqueeze(2).expand(-1, -1, communities, -1)
-        target = hidden.unsqueeze(1).expand(-1, communities, -1, -1)
+        batch_size, districts, node_dim = hidden.shape
+        if flow.shape != (batch_size, districts, districts):
+            raise ValueError("district flow shape mismatch")
+        source = hidden.unsqueeze(2).expand(-1, -1, districts, -1)
+        target = hidden.unsqueeze(1).expand(-1, districts, -1, -1)
         log_flow = torch.log1p(flow.clamp_min(0.0))
         message = self.edge_mlp(torch.cat([source, target, log_flow.unsqueeze(-1)], dim=-1))
         weighted = message * log_flow.unsqueeze(-1)
@@ -308,23 +390,26 @@ class CommunityFlowBlock(nn.Module):
         return self.norm(hidden + update)
 
 
-class CommunityHierarchy(nn.Module):
+class DistrictHierarchy(nn.Module):
     def __init__(
         self,
         n_nodes: int,
         node_dim: int,
-        n_communities: int,
+        n_districts: int,
         station_adjacency: torch.Tensor,
         link_positive_index: torch.Tensor | None,
         link_negative_index: torch.Tensor | None,
         dropout: float,
+        geo_spectral_dim: int = 8,
+        geo_embedding_dim: int = 16,
+        geo_strength: float = 0.1,
     ) -> None:
         super().__init__()
         self.n_nodes = int(n_nodes)
         self.node_dim = int(node_dim)
-        self.n_communities = int(n_communities)
-        if self.n_communities < 1:
-            raise ValueError("n_communities must be positive")
+        self.n_districts = int(n_districts)
+        if self.n_districts < 1:
+            raise ValueError("n_districts must be positive")
         self.register_buffer("station_adjacency", station_adjacency.coalesce())
         empty = torch.empty(2, 0, dtype=torch.long)
         self.register_buffer(
@@ -335,9 +420,18 @@ class CommunityHierarchy(nn.Module):
             "link_negative_index",
             empty if link_negative_index is None else link_negative_index.long(),
         )
-        self.assignment = mlp(node_dim * 2, node_dim, self.n_communities, layers=1, dropout=dropout)
-        self.static_block = CommunityGraphBlock(node_dim, dropout)
-        self.flow_block = CommunityFlowBlock(node_dim, dropout)
+        self.geographic_prior = GeographicPrior(
+            self.n_nodes,
+            self.node_dim,
+            station_adjacency,
+            geo_spectral_dim,
+            geo_embedding_dim,
+            geo_strength,
+            dropout,
+        )
+        self.assignment = mlp(node_dim * 2, node_dim, self.n_districts, layers=1, dropout=dropout)
+        self.static_block = DistrictGraphBlock(node_dim, dropout)
+        self.flow_block = DistrictFlowBlock(node_dim, dropout)
         self.broadcast = mlp(node_dim, node_dim, node_dim, layers=1, dropout=dropout)
         zero_last_linear(self.broadcast)
         self.flow_split_strength = nn.Parameter(torch.zeros(()))
@@ -347,8 +441,9 @@ class CommunityHierarchy(nn.Module):
         return self.flow_split_strength + (clipped - self.flow_split_strength).detach()
 
     def assignments(self, station_hidden: torch.Tensor, station_time: torch.Tensor) -> torch.Tensor:
+        anchored = self.geographic_prior(station_hidden)
         return torch.softmax(
-            self.assignment(torch.cat([station_hidden, station_time], dim=-1)), dim=-1
+            self.assignment(torch.cat([anchored, station_time], dim=-1)), dim=-1
         )
 
     def edge_partition(
@@ -366,7 +461,7 @@ class CommunityHierarchy(nn.Module):
         real_edge = valid & (origin > 0) & (destination > 0)
         safe_origin = (origin - 1).masked_fill(~real_edge, 0)
         safe_destination = (destination - 1).masked_fill(~real_edge, 0)
-        gather_shape = (-1, -1, self.n_communities)
+        gather_shape = (-1, -1, self.n_districts)
         source_assignment = assignment.gather(1, safe_origin.unsqueeze(-1).expand(gather_shape))
         target_assignment = assignment.gather(
             1, safe_destination.unsqueeze(-1).expand(gather_shape)
@@ -378,15 +473,15 @@ class CommunityHierarchy(nn.Module):
 
         strength = self.effective_flow_strength()
         node_edge_scale = 1.0 + strength * (intra_probability - 1.0)
-        community_count = count * real_edge.to(count.dtype) * strength
-        community_flow = torch.einsum(
-            "bec,bed,be->bcd", source_assignment, target_assignment, community_count
+        district_count = count * real_edge.to(count.dtype) * strength
+        district_flow = torch.einsum(
+            "bec,bed,be->bcd", source_assignment, target_assignment, district_count
         )
-        diagonal = torch.eye(self.n_communities, dtype=torch.bool, device=assignment.device)
-        community_flow = community_flow.masked_fill(diagonal.unsqueeze(0), 0.0)
-        if community_flow.shape != (batch_size, self.n_communities, self.n_communities):
-            raise RuntimeError("invalid community flow shape")
-        return node_edge_scale, community_flow
+        diagonal = torch.eye(self.n_districts, dtype=torch.bool, device=assignment.device)
+        district_flow = district_flow.masked_fill(diagonal.unsqueeze(0), 0.0)
+        if district_flow.shape != (batch_size, self.n_districts, self.n_districts):
+            raise RuntimeError("invalid district flow shape")
+        return node_edge_scale, district_flow
 
     def coarse_static_adjacency(self, assignment: torch.Tensor) -> torch.Tensor:
         propagated_assignment = sparse_graph_mm(self.station_adjacency, assignment)
@@ -415,17 +510,17 @@ class CommunityHierarchy(nn.Module):
             link_terms.append(-torch.log1p(-negative).mean())
         link = torch.stack(link_terms).mean() if link_terms else assignment.new_zeros(())
         usage = assignment.mean(dim=1)
-        balance = ((usage - 1.0 / self.n_communities) ** 2).mean() * self.n_communities
+        balance = ((usage - 1.0 / self.n_districts) ** 2).mean() * self.n_districts
         entropy = (
             -(assignment.clamp_min(1e-8) * assignment.clamp_min(1e-8).log()).sum(dim=-1).mean()
         )
-        active = (usage > (0.1 / self.n_communities)).to(assignment.dtype).sum(dim=-1).mean()
+        active = (usage > (0.1 / self.n_districts)).to(assignment.dtype).sum(dim=-1).mean()
         return {
-            "community_link": link,
-            "community_balance": balance,
-            "community_entropy": entropy,
-            "community_active": active,
-            "community_usage_max": usage.max(dim=-1).values.mean(),
+            "district_link": link,
+            "district_balance": balance,
+            "district_entropy": entropy,
+            "district_active": active,
+            "district_usage_max": usage.max(dim=-1).values.mean(),
         }
 
     def forward(
@@ -438,12 +533,12 @@ class CommunityHierarchy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         station_hidden = node_hidden[:, 1:]
         assignment = self.assignments(station_hidden, time_context[:, 1:])
-        node_edge_scale, community_flow = self.edge_partition(assignment, action_edges, step)
-        community_hidden = self.pool(station_hidden, assignment)
-        community_adjacency = self.coarse_static_adjacency(assignment)
-        community_hidden = self.static_block(community_hidden, community_adjacency)
-        community_hidden = self.flow_block(community_hidden, community_flow)
-        broadcast = torch.bmm(assignment, community_hidden)
+        node_edge_scale, district_flow = self.edge_partition(assignment, action_edges, step)
+        district_hidden = self.pool(station_hidden, assignment)
+        district_adjacency = self.coarse_static_adjacency(assignment)
+        district_hidden = self.static_block(district_hidden, district_adjacency)
+        district_hidden = self.flow_block(district_hidden, district_flow)
+        broadcast = torch.bmm(assignment, district_hidden)
         station_delta = self.broadcast(broadcast)
         delta = torch.cat([torch.zeros_like(node_hidden[:, :1]), station_delta], dim=1)
         regularization = self.regularization(assignment) if compute_regularization else {}
@@ -546,7 +641,7 @@ class StateDeltaDecoder(nn.Module):
         return F.softplus(previous_raw + delta, beta=5.0)
 
 
-class DreamTS(nn.Module):
+class RoaDreamer(nn.Module):
     def __init__(
         self,
         n_nodes: int,
@@ -565,12 +660,15 @@ class DreamTS(nn.Module):
         consistency_weight: float = 0.05,
         kl_balance: float = 0.8,
         free_nats: float = 1.0,
-        n_communities: int = 16,
-        community_link_weight: float = 0.01,
-        community_balance_weight: float = 0.05,
-        community_entropy_weight: float = 0.001,
-        community_link_positive_index: torch.Tensor | None = None,
-        community_link_negative_index: torch.Tensor | None = None,
+        n_districts: int = 16,
+        district_link_weight: float = 0.01,
+        district_balance_weight: float = 0.05,
+        district_entropy_weight: float = 0.001,
+        district_link_positive_index: torch.Tensor | None = None,
+        district_link_negative_index: torch.Tensor | None = None,
+        geo_spectral_dim: int = 8,
+        geo_embedding_dim: int = 16,
+        geo_strength: float = 0.1,
     ) -> None:
         super().__init__()
         self.n_nodes = int(n_nodes)
@@ -587,10 +685,13 @@ class DreamTS(nn.Module):
         self.consistency_weight = float(consistency_weight)
         self.kl_balance = float(kl_balance)
         self.free_nats = float(free_nats)
-        self.n_communities = int(n_communities)
-        self.community_link_weight = float(community_link_weight)
-        self.community_balance_weight = float(community_balance_weight)
-        self.community_entropy_weight = float(community_entropy_weight)
+        self.n_districts = int(n_districts)
+        self.district_link_weight = float(district_link_weight)
+        self.district_balance_weight = float(district_balance_weight)
+        self.district_entropy_weight = float(district_entropy_weight)
+        self.geo_spectral_dim = int(geo_spectral_dim)
+        self.geo_embedding_dim = int(geo_embedding_dim)
+        self.geo_strength = float(geo_strength)
 
         adjacency = build_sparse_adjacency(self.graph_nodes, static_edge_index, static_edge_weight)
         self.register_buffer("static_adjacency", adjacency)
@@ -600,14 +701,17 @@ class DreamTS(nn.Module):
         self.transition_graph = StaticGraphBlock(self.node_dim, self.dropout)
         self.edge_flow = EdgeFlowMessagePassing(self.n_nodes, self.node_dim, self.dropout)
         self.time_context = TimeContext(self.node_dim, self.horizon)
-        self.community = CommunityHierarchy(
+        self.district = DistrictHierarchy(
             self.n_nodes,
             self.node_dim,
-            self.n_communities,
+            self.n_districts,
             station_subgraph(adjacency, self.n_nodes),
-            community_link_positive_index,
-            community_link_negative_index,
+            district_link_positive_index,
+            district_link_negative_index,
             self.dropout,
+            self.geo_spectral_dim,
+            self.geo_embedding_dim,
+            self.geo_strength,
         )
         self.initial_stats = nn.Linear(self.node_dim, self.latent_dim * 2)
         self.node_gru = nn.GRUCell(self.node_dim * 2 + self.latent_dim, self.node_dim)
@@ -639,10 +743,13 @@ class DreamTS(nn.Module):
             "consistency_weight": self.consistency_weight,
             "kl_balance": self.kl_balance,
             "free_nats": self.free_nats,
-            "n_communities": self.n_communities,
-            "community_link_weight": self.community_link_weight,
-            "community_balance_weight": self.community_balance_weight,
-            "community_entropy_weight": self.community_entropy_weight,
+            "n_districts": self.n_districts,
+            "district_link_weight": self.district_link_weight,
+            "district_balance_weight": self.district_balance_weight,
+            "district_entropy_weight": self.district_entropy_weight,
+            "geo_spectral_dim": self.geo_spectral_dim,
+            "geo_embedding_dim": self.geo_embedding_dim,
+            "geo_strength": self.geo_strength,
         }
 
     @staticmethod
@@ -666,18 +773,18 @@ class DreamTS(nn.Module):
         step: int,
         time_index: torch.Tensor | None,
         *,
-        compute_community_regularization: bool = False,
+        compute_district_regularization: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         graph_hidden = self.transition_graph(hidden, self.static_adjacency)
         time_context = self.time_context(
             hidden.shape[0], self.graph_nodes, step, hidden.dtype, hidden.device, time_index
         )
-        community_delta, edge_scale, _, community_aux = self.community(
+        district_delta, edge_scale, _, district_aux = self.district(
             graph_hidden,
             time_context,
             action_edges,
             step,
-            compute_regularization=compute_community_regularization,
+            compute_regularization=compute_district_regularization,
         )
         edge_hidden, edge_stats = self.edge_flow(
             graph_hidden,
@@ -686,12 +793,12 @@ class DreamTS(nn.Module):
             edge_scale=edge_scale,
             validate_edges=False,
         )
-        edge_hidden = edge_hidden + community_delta
+        edge_hidden = edge_hidden + district_delta
         gru_input = torch.cat([edge_hidden, latent, time_context], dim=-1)
         next_hidden = self.node_gru(
             gru_input.reshape(-1, gru_input.shape[-1]), hidden.reshape(-1, self.node_dim)
         ).reshape_as(hidden)
-        return next_hidden, edge_stats, time_context, community_aux
+        return next_hidden, edge_stats, time_context, district_aux
 
     def decode_flow_raw(
         self, hidden: torch.Tensor, latent: torch.Tensor
@@ -814,29 +921,29 @@ class DreamTS(nn.Module):
         state_losses = []
         consistency_losses = []
         kl_losses = []
-        community_link_losses = []
-        community_balance_losses = []
-        community_entropy_losses = []
-        community_active_values = []
-        community_usage_max_values = []
+        district_link_losses = []
+        district_balance_losses = []
+        district_entropy_losses = []
+        district_active_values = []
+        district_usage_max_values = []
         predictions = []
         predicted_states = []
 
         for step in range(self.horizon):
-            hidden, edge_stats, time_context, community_aux = self.transition(
+            hidden, edge_stats, time_context, district_aux = self.transition(
                 hidden,
                 latent,
                 action_edges,
                 step,
                 time_index,
-                compute_community_regularization=True,
+                compute_district_regularization=True,
             )
-            if community_aux:
-                community_link_losses.append(community_aux["community_link"])
-                community_balance_losses.append(community_aux["community_balance"])
-                community_entropy_losses.append(community_aux["community_entropy"])
-                community_active_values.append(community_aux["community_active"])
-                community_usage_max_values.append(community_aux["community_usage_max"])
+            if district_aux:
+                district_link_losses.append(district_aux["district_link"])
+                district_balance_losses.append(district_aux["district_balance"])
+                district_entropy_losses.append(district_aux["district_entropy"])
+                district_active_values.append(district_aux["district_active"])
+                district_usage_max_values.append(district_aux["district_usage_max"])
             prior_mean, prior_std = self.stats(self.prior(hidden))
 
             observation = torch.cat(
@@ -899,20 +1006,20 @@ class DreamTS(nn.Module):
         consistency_loss = torch.stack(consistency_losses).mean()
         kl_loss = torch.stack(kl_losses).mean()
         zero = prior_nll.new_zeros(())
-        community_link_loss = (
-            torch.stack(community_link_losses).mean() if community_link_losses else zero
+        district_link_loss = (
+            torch.stack(district_link_losses).mean() if district_link_losses else zero
         )
-        community_balance_loss = (
-            torch.stack(community_balance_losses).mean() if community_balance_losses else zero
+        district_balance_loss = (
+            torch.stack(district_balance_losses).mean() if district_balance_losses else zero
         )
-        community_entropy_loss = (
-            torch.stack(community_entropy_losses).mean() if community_entropy_losses else zero
+        district_entropy_loss = (
+            torch.stack(district_entropy_losses).mean() if district_entropy_losses else zero
         )
-        community_active = (
-            torch.stack(community_active_values).mean() if community_active_values else zero
+        district_active = (
+            torch.stack(district_active_values).mean() if district_active_values else zero
         )
-        community_usage_max = (
-            torch.stack(community_usage_max_values).mean() if community_usage_max_values else zero
+        district_usage_max = (
+            torch.stack(district_usage_max_values).mean() if district_usage_max_values else zero
         )
         total = (
             prior_nll
@@ -921,9 +1028,9 @@ class DreamTS(nn.Module):
             + self.state_weight * state_loss
             + self.kl_weight * kl_loss
             + self.consistency_weight * consistency_loss
-            + self.community_link_weight * community_link_loss
-            + self.community_balance_weight * community_balance_loss
-            + self.community_entropy_weight * community_entropy_loss
+            + self.district_link_weight * district_link_loss
+            + self.district_balance_weight * district_balance_loss
+            + self.district_entropy_weight * district_entropy_loss
         )
         return {
             "loss": total,
@@ -933,13 +1040,13 @@ class DreamTS(nn.Module):
             "state": state_loss.detach(),
             "kl": kl_loss.detach(),
             "consistency": consistency_loss.detach(),
-            "community_link": community_link_loss.detach(),
-            "community_balance": community_balance_loss.detach(),
-            "community_entropy": community_entropy_loss.detach(),
-            "community_active": community_active.detach(),
-            "community_usage_max": community_usage_max.detach(),
-            "community_strength": self.community.effective_flow_strength().detach(),
-            "community_strength_raw": self.community.flow_split_strength.detach(),
+            "district_link": district_link_loss.detach(),
+            "district_balance": district_balance_loss.detach(),
+            "district_entropy": district_entropy_loss.detach(),
+            "district_active": district_active.detach(),
+            "district_usage_max": district_usage_max.detach(),
+            "district_strength": self.district.effective_flow_strength().detach(),
+            "district_strength_raw": self.district.flow_split_strength.detach(),
             "pred_flow": torch.stack(predictions, dim=1).detach(),
             "pred_state": torch.stack(predicted_states, dim=1).detach(),
         }

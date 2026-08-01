@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .data import BatchLoader, h5_path, read_action_rows, split_ranges
-from .model import ARCHITECTURE, SCHEMA_VERSION, DreamTS
+from .model import ARCHITECTURE, SCHEMA_VERSION, RoaDreamer
 
 ROOT = Path(__file__).resolve().parent
 THREAD_ENV_VARS = (
@@ -419,7 +419,7 @@ def fit_scalers(
     return ScalarScaler(state_mean, state_std), ChannelScaler(flow_mean, flow_std)
 
 
-def _community_link_edges(
+def _district_link_edges(
     src: np.ndarray, dst: np.ndarray, n_nodes: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     undirected = {
@@ -484,7 +484,7 @@ def load_static_graph(
         keep_indices.append(order[start : min(stop, start + top_k)])
     selected = np.concatenate(keep_indices) if keep_indices else np.empty(0, dtype=np.int64)
     src, dst, edge_time = src[selected], dst[selected], edge_time[selected]
-    link_positive, link_negative = _community_link_edges(src, dst, n_nodes)
+    link_positive, link_negative = _district_link_edges(src, dst, n_nodes)
     median_time = float(np.median(edge_time)) if edge_time.size else 1.0
     weights = np.clip(median_time / np.maximum(edge_time, 1.0), 0.05, 10.0).astype(np.float32)
 
@@ -513,8 +513,8 @@ def instantiate_model(
     edge_weight: torch.Tensor,
     link_positive_index: torch.Tensor | None = None,
     link_negative_index: torch.Tensor | None = None,
-) -> DreamTS:
-    return DreamTS(
+) -> RoaDreamer:
+    return RoaDreamer(
         n_nodes,
         static_edge_index=edge_index,
         static_edge_weight=edge_weight,
@@ -530,12 +530,15 @@ def instantiate_model(
         consistency_weight=args.consistency_weight,
         kl_balance=args.kl_balance,
         free_nats=args.free_nats,
-        n_communities=args.n_communities,
-        community_link_weight=args.community_link_weight,
-        community_balance_weight=args.community_balance_weight,
-        community_entropy_weight=args.community_entropy_weight,
-        community_link_positive_index=link_positive_index,
-        community_link_negative_index=link_negative_index,
+        n_districts=args.n_districts,
+        district_link_weight=args.district_link_weight,
+        district_balance_weight=args.district_balance_weight,
+        district_entropy_weight=args.district_entropy_weight,
+        geo_spectral_dim=args.geo_spectral_dim,
+        geo_embedding_dim=args.geo_embedding_dim,
+        geo_strength=args.geo_strength,
+        district_link_positive_index=link_positive_index,
+        district_link_negative_index=link_negative_index,
     )
 
 
@@ -590,7 +593,7 @@ def eval_metrics(
 
 def checkpoint_payload(
     args: argparse.Namespace,
-    model: DreamTS,
+    model: RoaDreamer,
     optimizer: torch.optim.Optimizer,
     scheduler,
     epoch: int,
@@ -603,13 +606,13 @@ def checkpoint_payload(
     return {
         "schema_version": SCHEMA_VERSION,
         "architecture": ARCHITECTURE,
-        "model_name": "dreamts",
+        "model_name": "roadreamer",
         "city": args.city,
         "model_config": model.model_config,
         "static_edge_index": adjacency.indices().cpu(),
         "static_edge_weight": adjacency.values().cpu(),
-        "community_link_positive_index": model.community.link_positive_index.cpu(),
-        "community_link_negative_index": model.community.link_negative_index.cpu(),
+        "district_link_positive_index": model.district.link_positive_index.cpu(),
+        "district_link_negative_index": model.district.link_negative_index.cpu(),
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
@@ -648,7 +651,7 @@ def batch_tensors(
 @torch.no_grad()
 def evaluate_split(
     args: argparse.Namespace,
-    model: DreamTS,
+    model: RoaDreamer,
     split: str,
     state_scaler: ScalarScaler,
     flow_scaler: ChannelScaler,
@@ -720,7 +723,7 @@ def evaluate_split(
 
 def train_model(
     args: argparse.Namespace,
-    model: DreamTS,
+    model: RoaDreamer,
     state_scaler: ScalarScaler,
     flow_scaler: ChannelScaler,
     device: torch.device,
@@ -827,7 +830,7 @@ def train_model(
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train the DreamTS world model on raw OD edge flows."
+        description="Train the RoaDreamer world model on raw OD edge flows."
     )
     parser.add_argument("--city", default="bayarea")
     parser.add_argument("--data-dir", type=Path, default=ROOT.parent / "data")
@@ -847,7 +850,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--latent-dim", type=int, default=16)
     parser.add_argument("--graph-layers", type=int, default=2)
     parser.add_argument("--graph-topk", type=int, default=16)
-    parser.add_argument("--n-communities", type=int, default=16)
+    parser.add_argument("--n-districts", type=int, default=16)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-5)
@@ -857,9 +860,12 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--point-weight", type=float, default=0.1)
     parser.add_argument("--state-weight", type=float, default=1.0)
     parser.add_argument("--consistency-weight", type=float, default=0.05)
-    parser.add_argument("--community-link-weight", type=float, default=0.01)
-    parser.add_argument("--community-balance-weight", type=float, default=0.05)
-    parser.add_argument("--community-entropy-weight", type=float, default=0.001)
+    parser.add_argument("--district-link-weight", type=float, default=0.01)
+    parser.add_argument("--district-balance-weight", type=float, default=0.05)
+    parser.add_argument("--district-entropy-weight", type=float, default=0.001)
+    parser.add_argument("--geo-spectral-dim", type=int, default=8)
+    parser.add_argument("--geo-embedding-dim", type=int, default=16)
+    parser.add_argument("--geo-strength", type=float, default=0.1)
     parser.add_argument("--kl-balance", type=float, default=0.8)
     parser.add_argument("--free-nats", type=float, default=1.0)
     parser.add_argument("--early-stopping-patience", type=int, default=8)
@@ -874,7 +880,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> dict[str, float]:
-    out_dir = args.out_dir / args.city / "dreamts"
+    out_dir = args.out_dir / args.city / "roadreamer"
     setup_logging(out_dir, append=args.resume_checkpoint is not None)
     seed_everything(args.seed)
     device = torch.device(
@@ -904,10 +910,13 @@ def run(args: argparse.Namespace) -> dict[str, float]:
             "consistency_weight",
             "kl_balance",
             "free_nats",
-            "n_communities",
-            "community_link_weight",
-            "community_balance_weight",
-            "community_entropy_weight",
+            "n_districts",
+            "district_link_weight",
+            "district_balance_weight",
+            "district_entropy_weight",
+            "geo_spectral_dim",
+            "geo_embedding_dim",
+            "geo_strength",
         ):
             setattr(args, key, config[key])
         state_scaler = ScalarScaler(
@@ -923,8 +932,8 @@ def run(args: argparse.Namespace) -> dict[str, float]:
             n_nodes,
             edge_index,
             edge_weight,
-            checkpoint["community_link_positive_index"],
-            checkpoint["community_link_negative_index"],
+            checkpoint["district_link_positive_index"],
+            checkpoint["district_link_negative_index"],
         ).to(device)
         model.load_state_dict(checkpoint["model"], strict=True)
     if args.eval_checkpoint is None:

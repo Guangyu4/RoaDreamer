@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import unittest
 from pathlib import Path
 
@@ -8,14 +9,15 @@ import h5py
 import numpy as np
 import torch
 
-from dreamts.data import read_action_rows
-from dreamts.experiment import load_static_graph, validate_checkpoint
-from dreamts.model import (
-    CommunityFlowBlock,
-    CommunityGraphBlock,
-    DreamTS,
+from roadreamer.data import read_action_rows
+from roadreamer.experiment import load_static_graph, validate_checkpoint
+from roadreamer.model import (
+    DistrictFlowBlock,
+    DistrictGraphBlock,
     EdgeFlowMessagePassing,
+    RoaDreamer,
     ZINBDecoder,
+    laplacian_positional_encoding,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,10 +31,10 @@ class IdentityScaler:
         return value
 
 
-def make_test_model(n_nodes: int = 5, horizon: int = 3) -> DreamTS:
+def make_test_model(n_nodes: int = 5, horizon: int = 3) -> RoaDreamer:
     nodes = torch.arange(n_nodes + 1)
     edge_index = torch.stack([nodes, nodes], dim=0)
-    return DreamTS(
+    return RoaDreamer(
         n_nodes,
         static_edge_index=edge_index,
         static_edge_weight=torch.ones(n_nodes + 1),
@@ -74,7 +76,7 @@ class EdgeFlowTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
-    def test_zero_initialized_community_path_matches_node_transition(self) -> None:
+    def test_zero_initialized_district_path_matches_node_transition(self) -> None:
         torch.manual_seed(7)
         model = make_test_model().eval()
         state = torch.rand(2, 5)
@@ -133,8 +135,8 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(torch.equal(sampled_a, sampled_b))
 
     def test_public_api_has_no_action_raw(self) -> None:
-        self.assertNotIn("action_raw", inspect.signature(DreamTS.loss).parameters)
-        self.assertNotIn("action_raw", inspect.signature(DreamTS.rollout).parameters)
+        self.assertNotIn("action_raw", inspect.signature(RoaDreamer.loss).parameters)
+        self.assertNotIn("action_raw", inspect.signature(RoaDreamer.rollout).parameters)
 
     def test_edge_flow_changes_prediction(self) -> None:
         torch.manual_seed(4)
@@ -151,15 +153,15 @@ class ModelTests(unittest.TestCase):
 
 
 class DistributionAndGraphTests(unittest.TestCase):
-    def test_community_blocks_are_permutation_equivariant(self) -> None:
+    def test_district_blocks_are_permutation_equivariant(self) -> None:
         torch.manual_seed(8)
         hidden = torch.randn(2, 4, 6)
         adjacency = torch.rand(2, 4, 4)
         adjacency = adjacency / adjacency.sum(dim=-1, keepdim=True)
         flow = torch.rand(2, 4, 4)
         permutation = torch.tensor([2, 0, 3, 1])
-        graph = CommunityGraphBlock(6, 0.0).eval()
-        dynamic = CommunityFlowBlock(6, 0.0).eval()
+        graph = DistrictGraphBlock(6, 0.0).eval()
+        dynamic = DistrictFlowBlock(6, 0.0).eval()
         graph_expected = graph(hidden, adjacency)[:, permutation]
         graph_actual = graph(hidden[:, permutation], adjacency[:, permutation][:, :, permutation])
         torch.testing.assert_close(graph_actual, graph_expected, atol=1e-6, rtol=1e-6)
@@ -172,23 +174,23 @@ class DistributionAndGraphTests(unittest.TestCase):
 
     def test_virtual_edges_stay_at_node_level(self) -> None:
         model = make_test_model(n_nodes=4)
-        model.community.flow_split_strength.data.fill_(1.0)
+        model.district.flow_split_strength.data.fill_(1.0)
         assignment = torch.tensor([[[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]])
-        model.community.n_communities = 2
+        model.district.n_districts = 2
         action = torch.tensor([[[0, 0, 1, 4], [0, 1, 2, 3], [0, 2, 3, 5]]], dtype=torch.float32)
-        scale, community_flow = model.community.edge_partition(assignment, action, 0)
+        scale, district_flow = model.district.edge_partition(assignment, action, 0)
         self.assertEqual(float(scale[0, 0]), 1.0)
         self.assertEqual(float(scale[0, 1]), 1.0)
         self.assertEqual(float(scale[0, 2]), 0.0)
-        self.assertEqual(float(community_flow.sum()), 5.0)
+        self.assertEqual(float(district_flow.sum()), 5.0)
 
     def test_flow_strength_can_recover_from_negative_raw_value(self) -> None:
         model = make_test_model(n_nodes=4)
-        model.community.flow_split_strength.data.fill_(-0.5)
-        strength = model.community.effective_flow_strength()
+        model.district.flow_split_strength.data.fill_(-0.5)
+        strength = model.district.effective_flow_strength()
         self.assertEqual(float(strength), 0.0)
         strength.backward()
-        self.assertEqual(float(model.community.flow_split_strength.grad), 1.0)
+        self.assertEqual(float(model.district.flow_split_strength.grad), 1.0)
 
     def test_zinb_is_finite_for_zero_and_large_counts(self) -> None:
         target = torch.tensor([[[0.0, 1000.0]]])
@@ -231,6 +233,65 @@ class DistributionAndGraphTests(unittest.TestCase):
     def test_legacy_checkpoint_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "incompatible"):
             validate_checkpoint({"model_name": "legacy_model"})
+
+
+class GeographicPriorTests(unittest.TestCase):
+    @staticmethod
+    def path_graph(n_nodes: int) -> torch.Tensor:
+        left = torch.arange(n_nodes - 1)
+        right = left + 1
+        index = torch.stack(
+            [torch.cat([left, right]), torch.cat([right, left])], dim=0
+        )
+        value = torch.ones(index.shape[1])
+        return torch.sparse_coo_tensor(index, value, (n_nodes, n_nodes)).coalesce()
+
+    def test_spectral_position_excludes_the_trivial_mode(self) -> None:
+        n_nodes, k = 12, 4
+        encoding = laplacian_positional_encoding(self.path_graph(n_nodes), k)
+        self.assertEqual(tuple(encoding.shape), (n_nodes, k))
+        constant = torch.full((n_nodes,), 1.0 / math.sqrt(n_nodes))
+        # every kept eigenvector is orthogonal to the trivial mode of a regular path graph
+        for column in range(k):
+            self.assertLess(abs(float(constant @ encoding[:, column])), 0.2)
+        gram = encoding.t() @ encoding
+        torch.testing.assert_close(gram, torch.eye(k), atol=1e-5, rtol=1e-5)
+
+    def test_spectral_position_is_deterministic_and_padded(self) -> None:
+        graph = self.path_graph(6)
+        first = laplacian_positional_encoding(graph, 3)
+        second = laplacian_positional_encoding(graph, 3)
+        torch.testing.assert_close(first, second, atol=0.0, rtol=0.0)
+        padded = laplacian_positional_encoding(self.path_graph(3), 5)
+        self.assertEqual(tuple(padded.shape), (3, 5))
+        torch.testing.assert_close(padded[:, 2:], torch.zeros(3, 3), atol=0.0, rtol=0.0)
+
+    def test_prior_shifts_the_assignment_and_zero_strength_disables_it(self) -> None:
+        torch.manual_seed(11)
+        model = make_test_model().eval()
+        hidden = torch.randn(2, model.n_nodes, model.node_dim)
+        time_context = torch.randn(2, model.n_nodes, model.node_dim)
+        prior = model.district.geographic_prior
+        self.assertEqual(tuple(prior.spectral_position.shape), (model.n_nodes, 8))
+        with torch.no_grad():
+            anchored = model.district.assignments(hidden, time_context)
+            prior.strength = 0.0
+            plain = model.district.assignments(hidden, time_context)
+        self.assertFalse(torch.allclose(anchored, plain, atol=1e-6))
+        torch.testing.assert_close(
+            plain.sum(dim=-1), torch.ones(2, model.n_nodes), atol=1e-5, rtol=1e-5
+        )
+
+    def test_prior_is_trained_only_through_the_station_embedding(self) -> None:
+        model = make_test_model()
+        prior = model.district.geographic_prior
+        self.assertNotIn(
+            "spectral_position", {name for name, _ in prior.named_parameters()}
+        )
+        self.assertIn("embedding", {name for name, _ in prior.named_parameters()})
+        self.assertIn(
+            "district.geographic_prior.spectral_position", model.state_dict().keys()
+        )
 
 
 if __name__ == "__main__":

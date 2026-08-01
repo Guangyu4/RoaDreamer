@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dreamts"
+name = "roadreamer"
 version = "0.1.0"
-description = "DreamTS (Dreaming at Two Scales), a graph world model for high-frequency urban dispatch."
+description = "RoaDreamer, a graph world model that dreams rebalancing operations across districts."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["dreamts*"]
+include = ["roadreamer*"]
 
 [tool.black]
 line-length = 100
