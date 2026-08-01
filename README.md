@@ -8,8 +8,7 @@ Public satisfaction with urban services depends on the decisions its operator ma
 frequency, and the impact of each action reaches far beyond the moment it is made. Existing
 forecasting and generative methods cannot reveal how the system will evolve once such a
 decision takes effect. RoaDreamer answers that question by rolling out the consequence of a
-prospective dispatch, and **RoaD-Agent** turns those imagined rollouts into dispatch
-policies.
+prospective dispatch.
 
 ## A New Task
 
@@ -40,126 +39,26 @@ different reach operate at their respective scales.
 station level and at a learned district level, a node-wise GRU advances all latent states,
 and the decoder outputs form the training losses.*
 
-### Injecting actions between stations
+RoaDreamer lifts the recurrent state-space design onto the station graph. Each dispatch
+action is injected at the station level as a directed message weighted by the relocated
+count, and the share that crosses a district boundary is deferred to a coarse level whose
+districts come from a soft assignment recomputed at every step. A geographic prior derived
+from the travel-time graph anchors that assignment, a node-wise GRU advances all latent
+states, and the decoders yield the flow and the inventory.
 
-For each active edge $e=(o,d,c)$ a directed message is built from its endpoints, where the
-flags $\iota_e$ separate genuine relocations from exchanges with the transit buffer node,
-
-$$
-m_e=\phi_{\mathrm{e}}\bigl([\,h_t^{o}\,\|\,h_t^{d}\,\|\,\iota_e\,]\bigr),
-\qquad \iota_e=\bigl(\mathbb{1}[o{=}0],\,\mathbb{1}[d{=}0]\bigr).
-$$
-
-Each node aggregates its incoming and outgoing messages into $u_i^{\mathrm{in}}$ and
-$u_i^{\mathrm{out}}$, two means weighted by the dispatched count, and the directional mass
-statistics $r_i$ enter as $\log(1+r_i)$,
-
-$$
-a_t^{i}=[\,u_i^{\mathrm{in}}\,\|\,u_i^{\mathrm{out}}\,\|\,\log(1{+}r_i)\,],
-\qquad
-\tilde h_t^{i}=\mathrm{LN}\Bigl(h_t^{i}+\phi_{\mathrm{u}}\bigl([\,h_t^{i}\,\|\,a_t^{i}\,]\bigr)\Bigr).
-$$
-
-Implemented by `EdgeFlowMessagePassing` in `roadreamer/model.py`.
-
-### Forming the districts
-
-A geographic prior anchors the soft assignment. Its topological component is read from the
-symmetrically normalised Laplacian of the static travel-time graph,
-
-$$
-L=I-\mathrm{Deg}(W)^{-1/2}\,W\,\mathrm{Deg}(W)^{-1/2},
-\qquad
-P=[\,v_2,\dots,v_{K+1}\,]\in\mathbb{R}^{N\times K},
-$$
-
-where $v_j$ is the eigenvector of the $j$-th smallest eigenvalue of $L$ and the trivial
-$v_1$ is excluded, so the row $P_i$ places station $i$ along the $K$ smoothest modes of the
-road network. The descriptor $g_i$ joins this fixed spectral position with a per-station
-embedding $\omega_i$ that trains with the model, an encoder $\phi_{\mathrm{geo}}$ maps
-$g_i$ to the node width, and a small weight $\alpha$ blends the prior into the state,
-
-$$
-g_i=[\,P_i\,\|\,\omega_i\,],
-\qquad
-\hat h_t^{i}=h_t^{i}+\alpha\,\phi_{\mathrm{geo}}(g_i).
-$$
-
-A shared head then predicts the membership over $C$ districts from the augmented states and
-the periodic time features $\tau_t$,
-
-$$
-S_t=\operatorname{softmax}\bigl(\psi([\,\hat h_t^{\mathcal{V}}\,\|\,\tau_t\,]))\in[0,1]^{N\times C}.
-$$
-
-The transit buffer node is excluded from $S_t$. Implemented by `GeographicPrior` and
-`DistrictHierarchy` in `roadreamer/model.py`.
-
-### Injecting actions between districts
-
-Writing $\pi_e=\sum_{k} S_t[o,k]\,S_t[d,k]$ for the probability that an edge stays inside a
-district, a learnable gate $\beta\in[0,1]$ reduces the count injected at the station level
-to $c\bigl(1-\beta(1-\pi_e)\bigr)$ and defers the withdrawn share to the district flow,
-
-$$
-F_{\mathrm{dis}}[k,l]=\beta\sum_{(o,d,c)\in\mathcal{A}_t} c\,S_t[o,k]\,S_t[d,l],
-\qquad k\neq l .
-$$
-
-The static graph is coarsened by the same memberships into
-$W_{\mathrm{dis}}=S_t^\top W S_t$, the two matrices form the mixed district graph
-$\mathcal{G}_t$, and the output of the chained blocks returns to the stations through
-$S_t$,
-
-$$
-\bar h_t^{\mathcal{V}}=\tilde h_t^{\mathcal{V}}
-+\rho\bigl(S_t\,\phi_{\mathrm{dis}}(S_t^{\top} h_t^{\mathcal{V}},\,\mathcal{G}_t)\bigr),
-$$
-
-where $\rho$ is initialised at zero so the district pathway takes effect gradually.
-Implemented by `DistrictGraphBlock`, `DistrictFlowBlock`, and `DistrictHierarchy`.
-
-### Assignment regularisers
-
-Three terms act on $\pi_{ij}=\sum_{k} S_t[i,k]S_t[j,k]$ and are added to the objective with
-the weights `0.01`, `0.05`, and `0.001`,
-
-$$
-\mathcal{L}_{\mathrm{link}}
-=\tfrac{1}{2}\Bigl(-\operatorname*{mean}_{(i,j)\in\mathcal{P}}\log \pi_{ij}
--\operatorname*{mean}_{(i,j)\in\mathcal{N}}\log(1-\pi_{ij})\Bigr),
-$$
-
-$$
-\mathcal{L}_{\mathrm{bal}}=\sum_{k=1}^{C}\Bigl(\bar u_k-\tfrac{1}{C}\Bigr)^{2},
-\qquad
-\mathcal{L}_{\mathrm{sharp}}=-\operatorname*{mean}_{i}\sum_{k=1}^{C} S_t[i,k]\log S_t[i,k].
-$$
-
-The positive set $\mathcal{P}$ collects the pairs joined by an edge of the static graph and
-the negative set $\mathcal{N}$ draws an equal number of non-adjacent pairs under a fixed
-seed. Implemented by `DistrictHierarchy.regularization`.
-
-### Learning objective
-
-A flow term scores the ZINB decoder under both latents and adds a point loss on the observed
-counts, a dynamics term supervises the inventory decoder against the mass-conserving
-reference $s_{t+1}=s_t+f_t^{\mathrm{in}}-f_t^{\mathrm{out}}+\delta_t$, and a balanced KL
-regularises the latent,
-
-$$
-\mathcal{L}=\mathcal{L}_{\mathrm{flow}}
-+\lambda_{\mathrm{dyn}}\mathcal{L}_{\mathrm{dyn}}
-+\lambda_{\mathrm{KL}}\mathcal{L}_{\mathrm{KL}} .
-$$
-
-Implemented by `RoaDreamer.loss`.
+| Component | Role | Code |
+|---|---|---|
+| `EdgeFlowMessagePassing` | Station-level injection of the OD actions and the directional mass statistics | `roadreamer/model.py` |
+| `GeographicPrior` | Spectral position on the travel-time graph plus a learned per-station embedding | `roadreamer/model.py` |
+| `DistrictHierarchy` | Soft assignment, the two-level split of every edge, and the assignment regularisers | `roadreamer/model.py` |
+| `DistrictGraphBlock`, `DistrictFlowBlock` | Propagation over the coarsened static graph and over the district flow | `roadreamer/model.py` |
+| `ZINBDecoder`, `StateDeltaDecoder` | Flow and inventory decoders | `roadreamer/model.py` |
+| `RoaDreamer.loss` | Flow term, mass-conserving dynamics term, and balanced KL | `roadreamer/model.py` |
 
 ## A New Dataset
 
 The dispatch events of four cities over two years are reconstructed purely from open records
-by an extended Edmonds-Karp procedure, with no private data involved. This repository
-releases the processed Bay Area part.
+by an extended Edmonds-Karp procedure, with no private data involved.
 
 | City | Stations | Samples | Action Edges |
 |---|---:|---:|---:|
@@ -168,7 +67,12 @@ releases the processed Bay Area part.
 | NYC | 2,390 | 62,157 | 39,514,193 |
 | Bay Area | 654 | 62,169 | 4,254,207 |
 
-See [data/README.md](data/README.md) for schemas and split sizes.
+Upload limits keep the complete benchmark out of this repository. `data/bayarea.h5` holds
+every hundredth sample of the Bay Area part, 622 samples with 42,409 action edges, taken at
+a fixed stride so the retained samples still span the whole two years. The schema, the
+loader, and the chronological 80/10/10 split are those of the complete file, so a run on the
+sample exercises the same code path at a fraction of the cost. See
+[data/README.md](data/README.md) for schemas and split sizes.
 
 ## Main Results
 
@@ -257,13 +161,13 @@ and `run.log`. Full prediction tensors are written only when `--save-predictions
 
 | Flag | Default | Meaning |
 |---|---:|---|
-| `--n-districts` | `16` | Number of district slots $C$. |
-| `--district-link-weight` | `0.01` | Weight of $\mathcal{L}_{\mathrm{link}}$. |
-| `--district-balance-weight` | `0.05` | Weight of $\mathcal{L}_{\mathrm{bal}}$. |
-| `--district-entropy-weight` | `0.001` | Weight of $\mathcal{L}_{\mathrm{sharp}}$. |
-| `--geo-spectral-dim` | `8` | Number of Laplacian eigenvectors $K$. |
-| `--geo-embedding-dim` | `16` | Width of the per-station embedding $\omega_i$. |
-| `--geo-strength` | `0.1` | Blending weight $\alpha$ of the geographic prior. |
+| `--n-districts` | `16` | Number of district slots. |
+| `--district-link-weight` | `0.01` | Weight of the link term that draws adjacent stations into one district. |
+| `--district-balance-weight` | `0.05` | Weight of the term that discourages empty and dominant districts. |
+| `--district-entropy-weight` | `0.001` | Weight of the term that sharpens each membership. |
+| `--geo-spectral-dim` | `8` | Number of Laplacian eigenvectors kept as the spectral position. |
+| `--geo-embedding-dim` | `16` | Width of the learned per-station embedding. |
+| `--geo-strength` | `0.1` | Blending weight of the geographic prior. |
 
 Setting `--geo-strength 0` removes the prior and reduces the assignment to the node states
 and the time features alone.
@@ -277,16 +181,6 @@ python evaluate.py \
 ```
 
 The evaluation command runs the complete model used by the main experiment.
-
-## Dispatch Policies
-
-The trained world model serves as the environment of a closed loop in which **RoaD-Agent**
-is post-trained. Every parameter of RoaDreamer is frozen, the agent proposes relocations in
-the same row format `[step, origin, destination, count]` that the world model consumes, the
-model advances one step and decodes the outcome, and a reward penalises unmet pickups,
-returns blocked by full docks, inventories outside the safe interval, and dispatch expense.
-PPO optimises an actor and a value critic over the eight imagined steps of the horizon, and
-no gradient flows into the frozen model. The agent code is not part of this release.
 
 ## Reproducibility Notes
 

@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 import torch
 
-from .data import BatchLoader, h5_path, read_action_rows, split_ranges
+from .data import BatchLoader, h5_path, read_action_rows, source_time_index, split_ranges
 from .model import ARCHITECTURE, SCHEMA_VERSION, RoaDreamer
 
 ROOT = Path(__file__).resolve().parent
@@ -335,6 +335,9 @@ def load_split_to_memory(args: argparse.Namespace, split: str) -> dict:
         )
         rows = decode_action_rows_batch(read_action_rows(handle, sample_slice), n_nodes, horizon)
         source_offset = int(handle.attrs.get("source_start_offset", 0))
+        source_index = (
+            np.asarray(handle["source_s"][:], dtype=np.int64) if "source_s" in handle else None
+        )
         city = str(handle.attrs.get("city", args.city))
     sample_index = np.arange(split_range.start, split_range.stop, dtype=np.int64)
     print(
@@ -346,7 +349,7 @@ def load_split_to_memory(args: argparse.Namespace, split: str) -> dict:
         "action_rows": rows_to_object_array(rows),
         "target_flow": target_flow,
         "sample_index": sample_index,
-        "source_s": sample_index + source_offset,
+        "source_s": source_time_index(sample_index, source_index, source_offset),
         "city": city,
     }
 

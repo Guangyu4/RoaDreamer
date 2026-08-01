@@ -55,6 +55,20 @@ def split_ranges(
     }
 
 
+def source_time_index(
+    indices: np.ndarray, source_index: np.ndarray | None, start_offset: int
+) -> np.ndarray:
+    """Absolute time index of the requested samples.
+
+    A subsampled file stores the index of every retained sample in ``source_s``, since its
+    samples are no longer consecutive. A complete file omits the dataset and the index
+    follows from the sample position and the start offset.
+    """
+    if source_index is not None:
+        return np.asarray(source_index, dtype=np.int64)[indices]
+    return (indices + int(start_offset)).astype(np.int64, copy=False)
+
+
 def _is_contiguous(indices: np.ndarray) -> bool:
     return indices.size > 0 and int(indices[-1]) - int(indices[0]) + 1 == indices.size
 
@@ -211,6 +225,9 @@ class BatchLoader:
             self.n_nodes = int(h["current_state"].shape[1])
             self.horizon = int(h.attrs.get("horizon", h["future_state"].shape[2]))
             self.source_start_offset = int(h.attrs.get("source_start_offset", 0))
+            self.source_index = (
+                np.asarray(h["source_s"][:], dtype=np.int64) if "source_s" in h else None
+            )
             self.action_offsets = (
                 np.asarray(h["action_offsets"][:], dtype=np.int64)
                 if "action_offsets" in h
@@ -256,8 +273,8 @@ class BatchLoader:
                         values = _read_indices(h[field], indices)
                     batch[field] = values
                 batch["sample_index"] = indices.copy()
-                batch["source_s"] = (indices + self.source_start_offset).astype(
-                    np.int64, copy=False
+                batch["source_s"] = source_time_index(
+                    indices, self.source_index, self.source_start_offset
                 )
                 batch["city"] = self.city
                 batch["split"] = self.split
