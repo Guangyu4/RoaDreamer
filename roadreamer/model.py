@@ -94,11 +94,7 @@ def station_subgraph(adjacency: torch.Tensor, n_nodes: int) -> torch.Tensor:
 
 
 def laplacian_positional_encoding(station_adjacency: torch.Tensor, k: int) -> torch.Tensor:
-    """Eigenvectors v_2..v_{K+1} of the symmetrically normalised Laplacian L = I - D^-1/2 W D^-1/2.
-
-    The travel-time graph is the only geographic input, so the spectral position is
-    derived from the released adjacency alone and no station coordinate is required.
-    """
+    """Eigenvectors v_2..v_{K+1} of the symmetrically normalised Laplacian L = I - D^-1/2 W D^-1/2."""
     weight = station_adjacency.coalesce().to_dense().float()
     n_nodes = weight.shape[0]
     weight = 0.5 * (weight + weight.t())

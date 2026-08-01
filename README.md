@@ -95,14 +95,6 @@ $$
 The transit buffer node is excluded from $S_t$. Implemented by `GeographicPrior` and
 `DistrictHierarchy` in `roadreamer/model.py`.
 
-> **Deviation from the paper.** The paper writes the descriptor as
-> $g_i=[\,\ell_i\,\|\,P_i\,\|\,\omega_i\,]$, whose first part $\ell_i$ holds the
-> standardised station coordinates. Releasing coordinates would identify the individual
-> docks of each city, so this implementation derives the whole geographic component from
-> the released travel-time adjacency and omits $\ell_i$. No further input is required, and
-> the spectral position already encodes the layout of the road network. This is the only
-> place where the released code departs from the formulation of the paper.
-
 ### Injecting actions between districts
 
 Writing $\pi_e=\sum_{k} S_t[o,k]\,S_t[d,k]$ for the probability that an edge stays inside a
